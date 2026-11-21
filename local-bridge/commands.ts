@@ -1,20 +1,8 @@
 import { spawn } from "node:child_process";
-import { appendFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
-import { stdin as input, stdout as output } from "node:process";
+import { approveOrDeny, DENIED, type ToolResult } from "./approval.js";
 
-/**
- * Ferramenta "run_command": executa um comando no PC do usuário.
- *
- * REGRA: nada roda sem aprovação explícita digitada no terminal do PC.
- * - O comando e a pasta são mostrados na tela antes.
- * - Só "s" aprova. Qualquer outra resposta, ou tempo esgotado, nega.
- * - Não existe opção para aprovar automaticamente.
- *
- * Cada pedido (aprovado ou negado) é registrado em command-log.txt.
- */
+/** Ferramenta "run_command": executa um comando no PC, sempre com aprovação. */
 
 export const RUN_COMMAND_TOOL = {
   name: "run_command",
@@ -37,48 +25,8 @@ export const RUN_COMMAND_TOOL = {
 };
 
 const MAX_COMMAND_LENGTH = 2000;
-const APPROVAL_TIMEOUT_MS = 45_000;
 const EXECUTION_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_CHARS = 100_000;
-const LOG_FILE = join(process.cwd(), "command-log.txt");
-
-type RunResult = { ok: boolean; result?: unknown; error?: string };
-
-async function log(line: string) {
-  try {
-    await appendFile(LOG_FILE, `${new Date().toISOString()} ${line}\n`);
-  } catch (err) {
-    console.error("Falha ao gravar command-log.txt:", err);
-  }
-}
-
-async function askApproval(command: string, cwd: string): Promise<boolean> {
-  console.log("");
-  console.log("==================================================");
-  console.log("PEDIDO DE COMANDO RECEBIDO DA IA");
-  console.log(`Pasta: ${cwd}`);
-  console.log("Comando:");
-  console.log(`  ${command}`);
-  console.log("==================================================");
-
-  const rl = createInterface({ input, output });
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), APPROVAL_TIMEOUT_MS);
-
-  try {
-    const answer = await rl.question(
-      `Permitir executar? (digite s para sim; qualquer outra tecla nega) [${APPROVAL_TIMEOUT_MS / 1000}s]: `,
-      { signal: abort.signal }
-    );
-    return answer.trim().toLowerCase() === "s";
-  } catch {
-    console.log("Tempo esgotado ou entrada fechada: comando negado.");
-    return false;
-  } finally {
-    clearTimeout(timer);
-    rl.close();
-  }
-}
 
 function execute(command: string, cwd: string) {
   const [bin, argv] =
@@ -127,8 +75,7 @@ function execute(command: string, cwd: string) {
   });
 }
 
-/** Valida, pede aprovação no PC e só então executa. */
-export async function runWithApproval(args: { command?: unknown; cwd?: unknown }): Promise<RunResult> {
+export async function runCommand(args: { command?: unknown; cwd?: unknown }): Promise<ToolResult> {
   const command = typeof args.command === "string" ? args.command.trim() : "";
   if (!command) return { ok: false, error: "campo 'command' obrigatório" };
   if (command.length > MAX_COMMAND_LENGTH) {
@@ -137,17 +84,14 @@ export async function runWithApproval(args: { command?: unknown; cwd?: unknown }
 
   const cwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : homedir();
 
-  const approved = await askApproval(command, cwd);
-  if (!approved) {
-    await log(`NEGADO cwd=${cwd} command=${JSON.stringify(command)}`);
-    return { ok: false, error: "negado pelo usuário no computador" };
-  }
+  const approved = await approveOrDeny("run_command", "executar comando", [
+    `Pasta: ${cwd}`,
+    `Comando: ${command}`,
+  ]);
+  if (!approved) return DENIED;
 
   console.log("Aprovado. Executando...");
   const run = await execute(command, cwd);
-  await log(
-    `APROVADO cwd=${cwd} command=${JSON.stringify(command)} exit=${run.exitCode} timedOut=${run.timedOut}`
-  );
 
   const text = [
     `exit: ${run.exitCode ?? "(não iniciou)"}${run.timedOut ? " (tempo esgotado)" : ""}`,
@@ -160,9 +104,6 @@ export async function runWithApproval(args: { command?: unknown; cwd?: unknown }
 
   return {
     ok: true,
-    result: {
-      content: [{ type: "text", text }],
-      isError: run.exitCode !== 0,
-    },
+    result: { content: [{ type: "text", text }], isError: run.exitCode !== 0 },
   };
 }

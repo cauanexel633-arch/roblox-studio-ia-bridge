@@ -1,8 +1,9 @@
 import { createClient } from "@ably/pubsub-device";
-import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { RUN_COMMAND_TOOL, runWithApproval } from "./commands.js";
+import { RUN_COMMAND_TOOL, runCommand } from "./commands.js";
+import { PC_TOOLS } from "./pc-tools.js";
+import { toTransferMessages } from "./transfer.js";
 
 function env(name: string, fallback?: string): string {
   const value = process.env[name] ?? fallback;
@@ -23,24 +24,6 @@ const ALLOWED = new Set(
   (process.env.ALLOWED_TOOLS ?? "").split(",").map((s) => s.trim()).filter(Boolean)
 );
 const UUID = /^[0-9a-f-]{36}$/i;
-const COMPRESS_THRESHOLD_BYTES = 48 * 1024;
-const MAX_ABLY_MESSAGE_BYTES = 60 * 1024;
-
-/** Comprime respostas grandes para respeitar o limite de publicação do Ably. */
-function encodeReply(payload: object): object {
-  const json = JSON.stringify(payload);
-  const raw = Buffer.from(json, "utf8");
-  if (raw.byteLength <= COMPRESS_THRESHOLD_BYTES) return payload;
-
-  const compressed = gzipSync(raw).toString("base64");
-  const envelope = { __bridgeEncoding: "gzip+base64", payload: compressed };
-  const envelopeBytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
-  if (envelopeBytes > MAX_ABLY_MESSAGE_BYTES) {
-    throw new Error(`Resposta ainda excede o limite do Ably após Gzip (${envelopeBytes} bytes)`);
-  }
-  console.log(`Resposta comprimida: ${raw.byteLength} → ${envelopeBytes} bytes`);
-  return envelope;
-}
 
 // 1. MCP oficial do Studio, como processo filho via stdio
 const mcp = new Client({ name: "roblox-studio-ia-bridge", version: "0.1.0" });
@@ -95,8 +78,14 @@ cmd.subscribe((msg) => {
 
   const reply = async (payload: object) => {
     try {
-      await out.publish("result", encodeReply(payload));
-      console.log(`[BRIDGE] Resposta publicada: ${commandName} (requestId=${requestId})`);
+      // Respostas grandes (ex.: captura de tela) são divididas em várias mensagens
+      const messages = toTransferMessages(payload);
+      for (const message of messages) {
+        await out.publish("result", message);
+      }
+      console.log(
+        `[BRIDGE] Resposta publicada: ${commandName} em ${messages.length} mensagem(ns) (requestId=${requestId})`
+      );
     } catch (error) {
       console.error(`[BRIDGE] Falha ao publicar resposta: ${commandName} (requestId=${requestId})`, error);
       throw error;
@@ -117,6 +106,9 @@ cmd.subscribe((msg) => {
         console.log(`[MCP] listTools concluído em ${Date.now() - startedAt}ms (requestId=${requestId})`);
         const exposed: unknown[] = tools.filter((t) => ALLOWED.has(t.name));
         if (ALLOWED.has(RUN_COMMAND_TOOL.name)) exposed.push(RUN_COMMAND_TOOL);
+        for (const [name, entry] of Object.entries(PC_TOOLS)) {
+          if (ALLOWED.has(name)) exposed.push(entry.definition);
+        }
         await reply({ ok: true, tools: exposed });
       } catch (error) {
         console.error(`[MCP] listTools falhou após ${Date.now() - startedAt}ms (requestId=${requestId})`, error);
@@ -135,7 +127,14 @@ cmd.subscribe((msg) => {
       // Comandos no PC: só executam após aprovação no terminal
       if (tool === RUN_COMMAND_TOOL.name) {
         console.log(`[BRIDGE] Pedido de comando recebido (requestId=${requestId})`);
-        await reply(await runWithApproval(args ?? {}));
+        await reply(await runCommand(args ?? {}));
+        return;
+      }
+
+      // Ferramentas do PC: cada uma pede aprovação antes de agir
+      if (tool && tool in PC_TOOLS) {
+        console.log(`[BRIDGE] Ferramenta do PC: ${tool} (requestId=${requestId})`);
+        await reply(await PC_TOOLS[tool].run(args ?? {}));
         return;
       }
 

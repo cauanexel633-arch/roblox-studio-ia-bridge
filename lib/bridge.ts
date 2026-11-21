@@ -1,6 +1,7 @@
 import { createHttpClient, createRealtimeClient } from "@ably/pubsub-server";
 import { randomUUID } from "crypto";
 import { gunzipSync } from "node:zlib";
+import { createAssembler } from "./transfer";
 
 export type BridgeReply =
   | { ok: true; result?: unknown; tools?: unknown[] }
@@ -66,9 +67,12 @@ export async function sendToBridge(
       realtime.connection.on("failed", (change) => {
         reject(new Error(`Ably: conexão falhou (${change.reason?.message ?? "motivo desconhecido"})`));
       });
+      // Respostas grandes chegam em várias partes; o montador guarda até a última
+      const assemble = createAssembler();
       resChannel.subscribe("result", (msg) => {
         try {
-          resolve(decodeBridgeReply(msg.data));
+          const complete = assemble(msg.data);
+          if (complete !== undefined) resolve(decodeBridgeReply(complete));
         } catch (err) {
           reject(new Error(`Falha ao decodificar resposta do bridge: ${err instanceof Error ? err.message : String(err)}`));
         }
