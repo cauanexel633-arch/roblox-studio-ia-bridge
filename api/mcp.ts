@@ -5,6 +5,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { safeEqual } from "../lib/auth";
 import { isValidAccessToken, publicBaseUrl } from "../lib/oauth";
 import { sendToBridge } from "../lib/bridge";
+import { imagesToLinks } from "../lib/image-link";
 
 // Comandos no PC esperam a aprovação humana (até 45 s), então o limite é maior
 export const config = { maxDuration: 60 };
@@ -79,7 +80,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // O resultado já vem no formato do MCP do Studio ({ content, isError })
     const result = reply.result as { content?: unknown[]; isError?: boolean } | undefined;
     if (result && Array.isArray(result.content)) {
-      return result as { content: { type: "text"; text: string }[]; isError?: boolean };
+      // Imagens viram links; a IA recebe o endereço em vez do arquivo bruto
+      const content = await imagesToLinks(result.content);
+      return { ...result, content } as { content: { type: "text"; text: string }[]; isError?: boolean };
     }
     return { content: [{ type: "text" as const, text: JSON.stringify(reply.result ?? null) }] };
   });
